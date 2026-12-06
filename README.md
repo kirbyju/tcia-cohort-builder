@@ -113,6 +113,13 @@ when the query-skill checkout is not adjacent to this repository. Set
 `TCIA_METADATA_V2_RELEASE_TAG` to test a different compatible stable tag, and
 `TCIA_IDC_METADATA_PARQUET` to override the local IDC detail index.
 
+Breast-Diagnosis Collection series in the participant cart use the TCIA
+version-aware download plan. The plan must match the installed bundle. If the
+plan is unavailable, the Explorer keeps those series out of the cart until it
+can verify their current route. Set `TCIA_PARTICIPANT_DOWNLOAD_PLAN_URL` to the
+deployment’s `/v2/participants/download-plan` endpoint when using a different
+TCIA service.
+
 ## Data refresh
 
 `idc_metadata.parquet` is retained in this repository for public DICOM

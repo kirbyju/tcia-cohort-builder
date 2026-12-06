@@ -27,13 +27,16 @@ from cohort_builder_data import (
     build_manifest_download,
     build_patient_index,
     cart_item,
+    cart_item_matches_bundle,
     collect_filtered_imaging_routes,
     count_visible_dataset_contexts,
     deduplicate_cart,
+    dicom_cart_items,
     filter_patient_groups_by_clinical_evidence,
     filter_patient_groups_by_dataset_type,
     filter_patient_groups_by_asset_facets,
     filter_imaging_rows,
+    load_current_collection_dicom,
     load_dataset_catalog,
     load_dataset_aspera_packages,
     load_dataset_clinical_downloads,
@@ -434,12 +437,28 @@ def reset_patient_results_page() -> None:
     st.session_state["patient_results_page"] = 1
 
 
-def render_brand_and_cart() -> None:
+def installed_bundle_fingerprint(paths: DataPaths) -> str:
+    if paths.bundle_manifest is None:
+        return ""
+    try:
+        return json.loads(paths.bundle_manifest.read_text(encoding="utf-8")).get(
+            "release_fingerprint", ""
+        )
+    except (OSError, ValueError):
+        return ""
+
+
+def render_brand_and_cart(paths: DataPaths) -> None:
     logo_source = str(LOGO_PATH) if LOGO_PATH.exists() else OFFICIAL_LOGO_URL
     st.sidebar.image(logo_source, width="stretch")
 
     st.sidebar.markdown("<div class='section-label'>Participant Explorer</div>", unsafe_allow_html=True)
-    items = st.session_state.get("cart_items", [])
+    stored = st.session_state.get("cart_items", [])
+    fingerprint = installed_bundle_fingerprint(paths)
+    items = [item for item in stored if cart_item_matches_bundle(item, fingerprint)]
+    if len(items) != len(stored):
+        st.session_state.cart_items = items
+        st.sidebar.warning("Breast-Diagnosis series need a current download plan. Add them to the cart again.")
     st.sidebar.metric("Items in cart", f"{len(items):,}")
     notice = st.session_state.pop("cart_notice", None)
     if notice:
@@ -883,6 +902,13 @@ def render_aspera_packages(paths: DataPaths, short_title: str, patient_key: str)
             st.caption(details)
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def cached_current_collection_dicom(
+    paths: DataPaths, participant_key: str, short_title: str, fingerprint: str,
+) -> pd.DataFrame:
+    return load_current_collection_dicom(paths, participant_key, short_title, fingerprint)
+
+
 def render_imaging(
     paths: DataPaths,
     catalog: pd.DataFrame,
@@ -911,11 +937,23 @@ def render_imaging(
         if str(value).strip()
     }
     access = next(iter(access_values)) if len(access_values) == 1 else "mixed"
+    fingerprint = installed_bundle_fingerprint(paths)
+    plan_unavailable = False
+
+    def current_collection_plan(participant_key: str, title: str) -> pd.DataFrame:
+        nonlocal plan_unavailable
+        try:
+            return cached_current_collection_dicom(paths, participant_key, title, fingerprint)
+        except (OSError, ValueError, KeyError, TypeError):
+            plan_unavailable = True
+            return pd.DataFrame()
+
     dicom = load_patient_idc_scope(
         paths,
         catalog,
         members,
         include_all_related=include_all_related,
+        current_collection_plan=current_collection_plan,
     )
     dicom = add_idc_imaging_facets(dicom)
     dicom_total_count = (
@@ -964,8 +1002,10 @@ def render_imaging(
     )
     if source_tabs[0].open:
       with source_tabs[0]:
+        if plan_unavailable:
+            st.warning("The current Breast-Diagnosis image plan is unavailable. Try again after the TCIA service and Explorer have the same bundle.")
         st.caption(
-            f"IDC series: {dicom_count:,} shown of {dicom_total_count:,} available · "
+            f"Public DICOM series: {dicom_count:,} shown of {dicom_total_count:,} available · "
             f"Public DICOM files outside IDC: {aspera_dicom_count:,}"
         )
         if dicom.empty:
@@ -975,7 +1015,7 @@ def render_imaging(
                     "Inventory records public DICOM files in a TCIA Aspera package."
                 )
             else:
-                st.info("No public IDC DICOM series are linked to this participant.")
+                st.info("No public DICOM series are available in this selection.")
         else:
             shown = add_idc_viewer_urls(dicom, access)
             columns = [
@@ -988,6 +1028,7 @@ def render_imaging(
                     "geometry_status",
                     "instanceCount",
                     "SeriesInstanceUID",
+                    "download_provider",
                     "viewer_url",
                 )
                 if column in shown
@@ -999,6 +1040,7 @@ def render_imaging(
                 column_config={
                     "viewer_url": st.column_config.LinkColumn("Viewer", display_text="Open viewer"),
                     "geometry_status": st.column_config.TextColumn("Image geometry"),
+                    "download_provider": st.column_config.TextColumn("Download source"),
                 },
             )
             add_label = (
@@ -1007,22 +1049,7 @@ def render_imaging(
                 else "Add all public DICOM series"
             )
             if st.button(add_label, key=f"draft_add_dicom_{patient_key}_{'all' if include_all_related else short_title}"):
-                finish_cart_add(
-                    add_cart_items(
-                        [
-                            cart_item(
-                                "dicom",
-                                row["SeriesInstanceUID"],
-                                short_title=str(row.get("short_title", short_title)),
-                                subject_id=subject_id,
-                                label=f"{row.get('Modality', 'DICOM')} · {row.get('SeriesDescription', '')}",
-                                source="IDC",
-                                access_level="open",
-                            )
-                            for _, row in shown.iterrows()
-                        ]
-                    )
-                )
+                finish_cart_add(add_cart_items(dicom_cart_items(shown)))
         if aspera_dicom_count:
             for member in members.itertuples(index=False):
                 if safe_int(getattr(member, "public_dicom_files_outside_idc", 0)):
@@ -1800,7 +1827,7 @@ def main() -> None:
         st.stop()
 
     st.session_state.setdefault("cart_items", [])
-    render_brand_and_cart()
+    render_brand_and_cart(paths)
     st.caption(
         f"Metadata: {V2_RELEASE_TAG} · {release_contract} · "
         f"{installed_profile.replace('_', ' ')} · "

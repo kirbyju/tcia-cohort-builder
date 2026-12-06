@@ -18,8 +18,9 @@ import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, quote, urlparse
+from urllib.request import Request, urlopen
 
 import pandas as pd
 import pyarrow.parquet as pq
@@ -28,6 +29,12 @@ import pyarrow.parquet as pq
 LOGGER = logging.getLogger(__name__)
 POLICY_URL = "https://www.cancerimagingarchive.net/nih-controlled-data-access-policy/"
 OPEN_ACCESS_LEVELS = {"open", "open_noncommercial"}
+# This Collection has a release-manifest-backed route in the TCIA service.
+VERSIONED_DICOM_COLLECTIONS = {"BREAST-DIAGNOSIS": "breast_diagnosis"}
+DEFAULT_PARTICIPANT_DOWNLOAD_PLAN_URL = (
+    "https://tcia.duckdns.org/v2/participants/download-plan"
+)
+
 ASPERA_MANIFEST_HEADER = "AsperaPackagePath"
 DATASET_TYPE_FILTERS = ("All", "Collection", "Analysis Result")
 GEOMETRY_FILTER_OPTIONS = ("Any", "Regular", "Irregular")
@@ -2540,12 +2547,81 @@ def load_patient_idc(
     ].copy()
 
 
+def load_current_collection_dicom(
+    paths: DataPaths, participant_key: str, short_title: str, fingerprint: str,
+) -> pd.DataFrame:
+    """Get cart-eligible series for a Collection with a release-specific DICOM route."""
+    if not fingerprint:
+        raise ValueError("The local TCIA bundle fingerprint is unavailable.")
+    assets = load_participant_assets(paths.participant_db, participant_key)
+    if assets.empty:
+        return pd.DataFrame()
+
+    public_dicom = assets[
+        assets["file_format"].eq("DICOM")
+        & assets["access_level"].isin(OPEN_ACCESS_LEVELS)
+        & assets["source_version"].ne("legacy")
+    ]
+    modalities = sorted({
+        modality.upper()
+        for value in public_dicom["modality"] for modality in split_tokens(value)
+    })
+    endpoint = os.environ.get(
+        "TCIA_PARTICIPANT_DOWNLOAD_PLAN_URL", DEFAULT_PARTICIPANT_DOWNLOAD_PLAN_URL
+    )
+    rows = []
+    for modality in modalities:
+        request = Request(
+            endpoint,
+            data=json.dumps({
+                "participant_keys": [participant_key],
+                "modality": modality,
+                "file_format": "DICOM",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(request, timeout=15) as response:
+            plan = json.load(response)
+        if (
+            not isinstance(plan, dict)
+            or plan.get("complete") is not True
+            or plan.get("scope", {}).get("metadata_snapshot") != fingerprint
+        ):
+            raise ValueError("Current series are unavailable for the installed TCIA bundle.")
+        for row in plan["rows"]:
+            if (
+                row["participant_key"] != participant_key
+                or row["short_title"].upper() != short_title.upper()
+                or row["dataset_type"] != "Collection"
+                or row["modality"] != modality
+                or row["provider"] not in {"NBIA", "IDC"}
+                or row["file_format"] != "DICOM"
+                or row["download_method"] != "dicom_manifest"
+                or row["access_level"] not in OPEN_ACCESS_LEVELS
+                or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", row["series_instance_uid"])
+            ):
+                raise ValueError("The service returned an out-of-scope DICOM series.")
+            rows.append({
+                "SeriesInstanceUID": row["series_instance_uid"],
+                "StudyInstanceUID": row["study_instance_uid"],
+                "Modality": modality,
+                "instanceCount": row["instance_count"],
+                "short_title": short_title,
+                "subject_id": row["participant_id"],
+                "download_provider": row["provider"],
+                "access_level": row["access_level"],
+                "plan_fingerprint": fingerprint,
+            })
+    return pd.DataFrame(rows)
+
+
 def load_patient_idc_scope(
     paths: DataPaths,
     catalog: pd.DataFrame,
     members: pd.DataFrame,
     *,
     include_all_related: bool = False,
+    current_collection_plan: Callable[[str, str], pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     """Return IDC series for one explicit participant imaging scope.
 
@@ -2562,11 +2638,25 @@ def load_patient_idc_scope(
         key=lambda series: series.astype(str).str.casefold(),
         kind="stable",
     )
+    versioned_collections = (
+        set(ordered.loc[ordered["dataset_type"].eq("Collection"), "short_title"].str.upper())
+        & VERSIONED_DICOM_COLLECTIONS.keys()
+        if current_collection_plan is not None else set()
+    )
     selected_rows = ordered
     if include_all_related:
         collection_rows = ordered[ordered["dataset_type"] == "Collection"]
         if not collection_rows.empty:
             selected_rows = collection_rows
+            if versioned_collections and "idc_collection_id" in ordered:
+                versioned_ids = {
+                    VERSIONED_DICOM_COLLECTIONS[title] for title in versioned_collections
+                }
+                derived = ordered[
+                    ordered["dataset_type"].eq("Analysis Result")
+                    & ordered["idc_collection_id"].isin(versioned_ids)
+                ]
+                selected_rows = pd.concat([collection_rows, derived])
 
     frames: list[pd.DataFrame] = []
     seen_physical_scopes: set[tuple[str, str]] = set()
@@ -2587,6 +2677,31 @@ def load_patient_idc_scope(
         analysis_result_id = first_present(
             row.get("idc_analysis_result_id")
         ) or None
+        if (
+            current_collection_plan is not None
+            and dataset_type == "Collection"
+            and short_title.upper() in versioned_collections
+        ):
+            planned = current_collection_plan(str(row["participant_key"]), short_title)
+            if not planned.empty:
+                # Descriptive fields and geometry are transferable only for exact UIDs.
+                detail = load_patient_idc(
+                    paths, catalog, short_title, subject_id,
+                    collection_id=collection_id, direct_collection_only=True,
+                )
+                if not detail.empty:
+                    shared = planned.columns.intersection(detail.columns)
+                    planned = planned.merge(
+                        detail.drop(columns=shared.difference(["SeriesInstanceUID"])),
+                        on="SeriesInstanceUID",
+                        how="left",
+                        validate="one_to_one",
+                    )
+                for column in ("StudyDate", "BodyPartExamined"):
+                    if column not in planned:
+                        planned[column] = None
+                frames.append(planned)
+            continue
         if include_all_related and dataset_type == "Collection":
             analysis_result_id = None
             physical_scope = (
@@ -2611,7 +2726,7 @@ def load_patient_idc_scope(
             ),
         )
         if not frame.empty:
-            frames.append(frame)
+            frames.append(frame.assign(download_provider="IDC", access_level="open"))
 
     if not frames:
         return pd.DataFrame()
@@ -3120,7 +3235,7 @@ def add_idc_viewer_urls(
             row.get("SeriesInstanceUID"),
             row.get("Modality"),
             access_level,
-        ),
+        ) if row.get("download_provider") != "NBIA" else "",
         axis=1,
     )
     result["study_date"] = result["StudyDate"].map(normalize_study_date)
@@ -3200,6 +3315,42 @@ def _aspera_manifest_csv(items: Iterable[Mapping[str, str]]) -> bytes:
     }
     writer.writerows(sorted(rows, key=lambda row: (row[0].casefold(), row[1].casefold())))
     return text.getvalue().encode("utf-8")
+
+
+def dicom_cart_items(frame: pd.DataFrame) -> list[dict[str, str]]:
+    items = []
+    for row in frame.to_dict("records"):
+        modality = str(row.get("Modality") or "DICOM")
+        description = row.get("SeriesDescription")
+        label = (
+            f"{modality} · {description}"
+            if pd.notna(description) and description
+            else modality
+        )
+        item = cart_item(
+            "dicom",
+            row["SeriesInstanceUID"],
+            short_title=row["short_title"],
+            subject_id=row.get("subject_id", ""),
+            label=label,
+            source=row["download_provider"],
+            access_level=row.get("access_level") or "open",
+        )
+        if item is not None:
+            if pd.notna(row.get("plan_fingerprint")):
+                item["plan_fingerprint"] = row["plan_fingerprint"]
+            items.append(item)
+    return items
+
+
+def cart_item_matches_bundle(item: Mapping[str, str], fingerprint: str) -> bool:
+    """Require a current plan for the cart's version-aware Collection entries."""
+    if (
+        item.get("route") == "dicom"
+        and item.get("short_title", "").upper() in VERSIONED_DICOM_COLLECTIONS
+    ):
+        return bool(fingerprint and item.get("plan_fingerprint") == fingerprint)
+    return True
 
 
 def build_manifest_download(

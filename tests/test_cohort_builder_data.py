@@ -12,6 +12,7 @@ from cohort_builder_data import (
     ASPERA_MANIFEST_HEADER,
     DataPaths,
     add_idc_imaging_facets,
+    add_idc_viewer_urls,
     add_public_aspera_package_urls,
     aggregate_idc,
     build_patient_index,
@@ -21,10 +22,12 @@ from cohort_builder_data import (
     canonical_imaging_token,
     canonicalize_patient_categories,
     cart_item,
+    cart_item_matches_bundle,
     collapse_clinical_subject_aliases,
     collect_filtered_imaging_routes,
     count_visible_dataset_contexts,
     deduplicate_cart,
+    dicom_cart_items,
     enrich_participants_with_clinical_detail,
     exclude_nlst_clinical_only,
     filter_patient_groups_by_clinical_evidence,
@@ -37,6 +40,7 @@ from cohort_builder_data import (
     load_clinical_subjects,
     load_idc_series,
     load_idc_patient_search_summary,
+    load_current_collection_dicom,
     load_dataset_aspera_packages,
     load_dataset_clinical_downloads,
     load_patient_idc,
@@ -1758,6 +1762,87 @@ class CohortBuilderDataTests(unittest.TestCase):
             "/slim/studies/1.2.3/series/1.2.3.4",
             idc_viewer_url("1.2.3", "1.2.3.4", "SM", "open"),
         )
+
+    def test_versioned_collection_cart_uses_current_images_and_separate_sr(self):
+        collection = "BREAST-DIAGNOSIS"
+        analysis = "DICOM-SR-Breast-Clinical"
+        paths = mock.Mock(spec=DataPaths, participant_db=Path("participants.sqlite"))
+        members = pd.DataFrame([
+            {"dataset_type": "Collection", "participant_key": "participant",
+             "short_title": collection, "subject_id": "public-subject",
+             "idc_collection_id": "breast_diagnosis"},
+            {"dataset_type": "Analysis Result", "participant_key": "derived",
+             "short_title": analysis, "subject_id": "public-subject",
+             "idc_collection_id": "breast_diagnosis",
+             "idc_analysis_result_id": "dicom_sr_breast_clinical"},
+        ])
+        assets = pd.DataFrame([{
+            "file_format": "DICOM", "access_level": "open", "modality": "MR",
+            "source_version": "2",
+        }])
+        current = {
+            "participant_key": "participant", "short_title": collection, "participant_id": "public-subject",
+            "dataset_type": "Collection", "modality": "MR", "provider": "NBIA", "file_format": "DICOM",
+            "download_method": "dicom_manifest", "access_level": "open",
+            "series_instance_uid": "1.2.3", "study_instance_uid": "1.2", "instance_count": 7,
+        }
+        body = {"complete": True, "scope": {"metadata_snapshot": "current"}, "rows": [current]}
+
+        def idc_rows(*args, **kwargs):
+            is_result = kwargs.get("analysis_result_id") == "dicom_sr_breast_clinical"
+            return pd.DataFrame([{
+                "SeriesInstanceUID": "1.2.4" if is_result else "1.2.2",
+                "StudyInstanceUID": "1.2", "StudyDate": "2020-01-01",
+                "Modality": "SR" if is_result else "MR", "short_title": args[2],
+                "SeriesDescription": "Report" if is_result else "Retired image",
+            }])
+
+        with (
+            mock.patch("cohort_builder_data.load_participant_assets", return_value=assets),
+            mock.patch("cohort_builder_data.urlopen", return_value=io.BytesIO(json.dumps(body).encode())) as fetch,
+            mock.patch("cohort_builder_data.load_patient_idc", side_effect=idc_rows),
+        ):
+            def plan(key, title):
+                return load_current_collection_dicom(paths, key, title, "current")
+
+            rows = load_patient_idc_scope(
+                paths, pd.DataFrame(), members,
+                include_all_related=True, current_collection_plan=plan,
+            )
+            request = fetch.call_args.args[0]
+            self.assertEqual(json.loads(request.data), {
+                "participant_keys": ["participant"], "modality": "MR", "file_format": "DICOM",
+            })
+
+        shown = add_idc_viewer_urls(rows, "open")
+        self.assertEqual(shown.loc[shown["download_provider"].eq("NBIA"), "viewer_url"].tolist(), [""])
+        self.assertTrue(shown.loc[shown["Modality"].eq("SR"), "viewer_url"].iloc[0])
+        items = dicom_cart_items(shown)
+        self.assertEqual(
+            [(i["value"], i["short_title"], i["source"]) for i in items],
+            [("1.2.3", collection, "NBIA"), ("1.2.4", analysis, "IDC")],
+        )
+        payload, _, _, _ = build_manifest_download(items)
+        self.assertEqual(payload, b"SeriesInstanceUID\n1.2.3\n1.2.4\n")
+        self.assertTrue(cart_item_matches_bundle(items[0], "current"))
+        self.assertFalse(cart_item_matches_bundle(items[0], "next"))
+        self.assertFalse(cart_item_matches_bundle(dict(items[0], plan_fingerprint=""), "current"))
+        self.assertTrue(cart_item_matches_bundle(items[1], "next"))
+
+    def test_versioned_collection_rejects_plan_from_a_different_snapshot(self):
+        assets = pd.DataFrame([{
+            "file_format": "DICOM", "access_level": "open", "modality": "MR",
+            "source_version": "2",
+        }])
+        body = {"complete": True, "scope": {"metadata_snapshot": "old"}, "rows": []}
+        with (
+            mock.patch("cohort_builder_data.load_participant_assets", return_value=assets),
+            mock.patch("cohort_builder_data.urlopen", return_value=io.BytesIO(json.dumps(body).encode())),
+        ):
+            with self.assertRaisesRegex(ValueError, "installed TCIA bundle"):
+                load_current_collection_dicom(
+                    mock.Mock(), "participant", "BREAST-DIAGNOSIS", "current",
+                )
 
     def test_cart_deduplicates_by_route_and_value(self):
         item = cart_item(
