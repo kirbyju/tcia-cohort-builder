@@ -458,7 +458,7 @@ def render_brand_and_cart(paths: DataPaths) -> None:
     items = [item for item in stored if cart_item_matches_bundle(item, fingerprint)]
     if len(items) != len(stored):
         st.session_state.cart_items = items
-        st.sidebar.warning("Breast-Diagnosis series need a current download plan. Add them to the cart again.")
+        st.sidebar.warning("Public DICOM series from an older download plan were removed. Add them to the cart again.")
     st.sidebar.metric("Items in cart", f"{len(items):,}")
     notice = st.session_state.pop("cart_notice", None)
     if notice:
@@ -905,8 +905,9 @@ def render_aspera_packages(paths: DataPaths, short_title: str, patient_key: str)
 @st.cache_data(ttl=120, show_spinner=False)
 def cached_current_collection_dicom(
     paths: DataPaths, participant_key: str, short_title: str, fingerprint: str,
+    dataset_type: str,
 ) -> pd.DataFrame:
-    return load_current_collection_dicom(paths, participant_key, short_title, fingerprint)
+    return load_current_collection_dicom(paths, participant_key, short_title, fingerprint, dataset_type)
 
 
 def render_imaging(
@@ -940,10 +941,10 @@ def render_imaging(
     fingerprint = installed_bundle_fingerprint(paths)
     plan_unavailable = False
 
-    def current_collection_plan(participant_key: str, title: str) -> pd.DataFrame:
+    def current_collection_plan(participant_key: str, title: str, dataset_type: str) -> pd.DataFrame:
         nonlocal plan_unavailable
         try:
-            return cached_current_collection_dicom(paths, participant_key, title, fingerprint)
+            return cached_current_collection_dicom(paths, participant_key, title, fingerprint, dataset_type)
         except (OSError, ValueError, KeyError, TypeError):
             plan_unavailable = True
             return pd.DataFrame()
@@ -1003,7 +1004,7 @@ def render_imaging(
     if source_tabs[0].open:
       with source_tabs[0]:
         if plan_unavailable:
-            st.warning("The current Breast-Diagnosis image plan is unavailable. Try again after the TCIA service and Explorer have the same bundle.")
+            st.warning("A public DICOM download plan is unavailable. Check that the TCIA service and Explorer have the same bundle.")
         st.caption(
             f"Public DICOM series: {dicom_count:,} shown of {dicom_total_count:,} available · "
             f"Public DICOM files outside IDC: {aspera_dicom_count:,}"

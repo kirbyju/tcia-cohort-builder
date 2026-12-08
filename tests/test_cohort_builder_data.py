@@ -1801,9 +1801,10 @@ class CohortBuilderDataTests(unittest.TestCase):
             mock.patch("cohort_builder_data.load_participant_assets", return_value=assets),
             mock.patch("cohort_builder_data.urlopen", return_value=io.BytesIO(json.dumps(body).encode())) as fetch,
             mock.patch("cohort_builder_data.load_patient_idc", side_effect=idc_rows),
+            mock.patch("cohort_builder_data.public_manifest_scopes", return_value={("Collection", collection)}),
         ):
-            def plan(key, title):
-                return load_current_collection_dicom(paths, key, title, "current")
+            def plan(key, title, kind):
+                return load_current_collection_dicom(paths, key, title, "current", kind)
 
             rows = load_patient_idc_scope(
                 paths, pd.DataFrame(), members,
@@ -1843,6 +1844,39 @@ class CohortBuilderDataTests(unittest.TestCase):
                 load_current_collection_dicom(
                     mock.Mock(), "participant", "BREAST-DIAGNOSIS", "current",
                 )
+
+    def test_mixed_access_patient_displays_linked_nbia_annotations(self):
+        title = "AHEP0731-Tumor-Annotations"
+        members = pd.DataFrame([
+            {"dataset_type": "Collection", "short_title": "AHEP0731", "participant_key": "ctdc"},
+            {"dataset_type": "Analysis Result", "short_title": title, "participant_key": "annotations"},
+        ])
+        assets = pd.DataFrame([{
+            "file_format": "DICOM", "access_level": "open", "modality": "RTSTRUCT",
+            "source_version": "1",
+        }])
+        body = {"complete": True, "scope": {"metadata_snapshot": "current"}, "rows": [{
+            "participant_key": "annotations", "short_title": title, "participant_id": "AHEP0731-PASYWD",
+            "dataset_type": "Analysis Result", "modality": "RTSTRUCT", "provider": "NBIA",
+            "file_format": "DICOM", "download_method": "dicom_manifest", "access_level": "open",
+            "series_instance_uid": "1.2.3", "study_instance_uid": "1.2", "instance_count": 1,
+        }]}
+        paths = mock.Mock(spec=DataPaths, participant_db=Path("participants.sqlite"))
+        with (
+            mock.patch("cohort_builder_data.load_participant_assets", return_value=assets),
+            mock.patch("cohort_builder_data.urlopen", return_value=io.BytesIO(json.dumps(body).encode())),
+            mock.patch("cohort_builder_data.public_manifest_scopes", return_value={("Analysis Result", title)}),
+            mock.patch("cohort_builder_data.load_patient_idc", return_value=pd.DataFrame()),
+        ):
+            rows = load_patient_idc_scope(
+                paths, pd.DataFrame(), members, include_all_related=True,
+                current_collection_plan=lambda key, name, kind: load_current_collection_dicom(
+                    paths, key, name, "current", kind,
+                ),
+            )
+        shown = add_idc_viewer_urls(rows, "mixed")
+        self.assertEqual(shown["viewer_url"].tolist(), [""])
+        self.assertEqual([(i["source"], i["value"]) for i in dicom_cart_items(shown)], [("NBIA", "1.2.3")])
 
     def test_cart_deduplicates_by_route_and_value(self):
         item = cart_item(

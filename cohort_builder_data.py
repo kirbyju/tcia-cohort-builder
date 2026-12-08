@@ -8,6 +8,7 @@ without launching the web application.
 from __future__ import annotations
 
 import csv
+from contextlib import closing
 import io
 import json
 import logging
@@ -28,9 +29,7 @@ import pyarrow.parquet as pq
 
 LOGGER = logging.getLogger(__name__)
 POLICY_URL = "https://www.cancerimagingarchive.net/nih-controlled-data-access-policy/"
-OPEN_ACCESS_LEVELS = {"open", "open_noncommercial"}
-# This Collection has a release-manifest-backed route in the TCIA service.
-VERSIONED_DICOM_COLLECTIONS = {"BREAST-DIAGNOSIS": "breast_diagnosis"}
+OPEN_ACCESS_LEVELS = {"open", "public", "open_noncommercial"}
 DEFAULT_PARTICIPANT_DOWNLOAD_PLAN_URL = (
     "https://tcia.duckdns.org/v2/participants/download-plan"
 )
@@ -2549,8 +2548,9 @@ def load_patient_idc(
 
 def load_current_collection_dicom(
     paths: DataPaths, participant_key: str, short_title: str, fingerprint: str,
+    dataset_type: str = "Collection",
 ) -> pd.DataFrame:
-    """Get cart-eligible series for a Collection with a release-specific DICOM route."""
+    """Get cart-eligible series for a dataset with a manifest-backed DICOM route."""
     if not fingerprint:
         raise ValueError("The local TCIA bundle fingerprint is unavailable.")
     assets = load_participant_assets(paths.participant_db, participant_key)
@@ -2592,7 +2592,7 @@ def load_current_collection_dicom(
             if (
                 row["participant_key"] != participant_key
                 or row["short_title"].upper() != short_title.upper()
-                or row["dataset_type"] != "Collection"
+                or row["dataset_type"] != dataset_type
                 or row["modality"] != modality
                 or row["provider"] not in {"NBIA", "IDC"}
                 or row["file_format"] != "DICOM"
@@ -2615,13 +2615,30 @@ def load_current_collection_dicom(
     return pd.DataFrame(rows)
 
 
+def public_manifest_scopes(
+    path: Path, members: pd.DataFrame, *, editions_only: bool = False
+) -> set[tuple[str, str]]:
+    if "public_dicom_manifest_scopes" not in sqlite_objects(path):
+        return set()
+    with closing(_connect_readonly(path)) as conn:
+        return {
+            (kind, title)
+            for kind, title in members[["dataset_type", "short_title"]].itertuples(index=False, name=None)
+            if conn.execute(
+                "SELECT 1 FROM public_dicom_manifest_scopes "
+                "WHERE dataset_type=? AND short_title=? AND verified IN (1, ?) LIMIT 1",
+                (kind, title, 1 if editions_only else 2),
+            ).fetchone()
+        }
+
+
 def load_patient_idc_scope(
     paths: DataPaths,
     catalog: pd.DataFrame,
     members: pd.DataFrame,
     *,
     include_all_related: bool = False,
-    current_collection_plan: Callable[[str, str], pd.DataFrame] | None = None,
+    current_collection_plan: Callable[[str, str, str], pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     """Return IDC series for one explicit participant imaging scope.
 
@@ -2638,25 +2655,21 @@ def load_patient_idc_scope(
         key=lambda series: series.astype(str).str.casefold(),
         kind="stable",
     )
-    versioned_collections = (
-        set(ordered.loc[ordered["dataset_type"].eq("Collection"), "short_title"].str.upper())
-        & VERSIONED_DICOM_COLLECTIONS.keys()
+    manifest_scopes = (
+        public_manifest_scopes(paths.participant_db, ordered)
         if current_collection_plan is not None else set()
     )
     selected_rows = ordered
-    if include_all_related:
+    combined_idc_scope = include_all_related and not manifest_scopes
+    if combined_idc_scope:
         collection_rows = ordered[ordered["dataset_type"] == "Collection"]
         if not collection_rows.empty:
             selected_rows = collection_rows
-            if versioned_collections and "idc_collection_id" in ordered:
-                versioned_ids = {
-                    VERSIONED_DICOM_COLLECTIONS[title] for title in versioned_collections
-                }
-                derived = ordered[
-                    ordered["dataset_type"].eq("Analysis Result")
-                    & ordered["idc_collection_id"].isin(versioned_ids)
-                ]
-                selected_rows = pd.concat([collection_rows, derived])
+    elif include_all_related:
+        selected_rows = pd.concat([
+            ordered[ordered["dataset_type"].eq("Collection")],
+            ordered[~ordered["dataset_type"].eq("Collection")],
+        ])
 
     frames: list[pd.DataFrame] = []
     seen_physical_scopes: set[tuple[str, str]] = set()
@@ -2679,15 +2692,15 @@ def load_patient_idc_scope(
         ) or None
         if (
             current_collection_plan is not None
-            and dataset_type == "Collection"
-            and short_title.upper() in versioned_collections
+            and (dataset_type, short_title) in manifest_scopes
         ):
-            planned = current_collection_plan(str(row["participant_key"]), short_title)
+            planned = current_collection_plan(str(row["participant_key"]), short_title, dataset_type)
             if not planned.empty:
                 # Descriptive fields and geometry are transferable only for exact UIDs.
                 detail = load_patient_idc(
                     paths, catalog, short_title, subject_id,
-                    collection_id=collection_id, direct_collection_only=True,
+                    collection_id=collection_id, analysis_result_id=analysis_result_id,
+                    direct_collection_only=dataset_type == "Collection",
                 )
                 if not detail.empty:
                     shared = planned.columns.intersection(detail.columns)
@@ -2702,7 +2715,7 @@ def load_patient_idc_scope(
                         planned[column] = None
                 frames.append(planned)
             continue
-        if include_all_related and dataset_type == "Collection":
+        if combined_idc_scope and dataset_type == "Collection":
             analysis_result_id = None
             physical_scope = (
                 (collection_id or short_title).casefold(),
@@ -2722,7 +2735,7 @@ def load_patient_idc_scope(
                 analysis_result_id if dataset_type == "Analysis Result" else None
             ),
             direct_collection_only=(
-                dataset_type == "Collection" and not include_all_related
+                dataset_type == "Collection" and not combined_idc_scope
             ),
         )
         if not frame.empty:
@@ -3235,7 +3248,7 @@ def add_idc_viewer_urls(
             row.get("SeriesInstanceUID"),
             row.get("Modality"),
             access_level,
-        ) if row.get("download_provider") != "NBIA" else "",
+        ) if row.get("download_provider") == "IDC" or not row.get("download_provider") else "",
         axis=1,
     )
     result["study_date"] = result["StudyDate"].map(normalize_study_date)
@@ -3344,10 +3357,10 @@ def dicom_cart_items(frame: pd.DataFrame) -> list[dict[str, str]]:
 
 
 def cart_item_matches_bundle(item: Mapping[str, str], fingerprint: str) -> bool:
-    """Require a current plan for the cart's version-aware Collection entries."""
+    """Require a current bundle for a manifest-backed cart entry."""
     if (
         item.get("route") == "dicom"
-        and item.get("short_title", "").upper() in VERSIONED_DICOM_COLLECTIONS
+        and ("plan_fingerprint" in item or item.get("source") == "NBIA")
     ):
         return bool(fingerprint and item.get("plan_fingerprint") == fingerprint)
     return True
@@ -3681,6 +3694,23 @@ def collect_filtered_imaging_routes(
         )
         unrouted.append(result)
 
+    manifest_scopes = (
+        public_manifest_scopes(paths.participant_db, patients)
+        if "IDC DICOM" in requested and "dataset_type" in patients and paths.participant_db
+        else set()
+    )
+    if manifest_scopes:
+        manifest_rows = _read_export_rows(
+            paths.participant_db, ("public_dicom_manifest_series",),
+            "dataset_type, short_title, participant_id AS subject_id, series_uid AS SeriesInstanceUID, modality",
+            "short_title", sorted({title for _, title in manifest_scopes}),
+        )
+        if not manifest_rows.empty:
+            selected_scopes = patients[["dataset_type", "short_title"]].drop_duplicates()
+            manifest_rows = manifest_rows.merge(selected_scopes, on=["dataset_type", "short_title"])
+            manifest_rows = filter_rows(add_idc_imaging_facets(manifest_rows))
+            routes["SeriesInstanceUID"] = manifest_rows["SeriesInstanceUID"].astype(str).tolist()
+
     if "IDC DICOM" in requested and paths.idc_parquet.exists():
         analysis_values = patients.get(
             "idc_analysis_result_id", pd.Series(index=patients.index, dtype=str)
@@ -3737,8 +3767,14 @@ def collect_filtered_imaging_routes(
             )
             dicom = dicom[~derived_collection_rows].copy()
         dicom = filter_rows(add_idc_imaging_facets(dicom))
+        if manifest_scopes and not dicom.empty:
+            # Catalog titles identify the scoped rows after the IDC dataset join.
+            manifest_titles = {title for _, title in public_manifest_scopes(
+                paths.participant_db, patients, editions_only=True,
+            )}
+            dicom = dicom.loc[~dicom["short_title"].isin(manifest_titles)]
         routed = dicom["SeriesInstanceUID"].fillna("").astype(str).str.strip() != ""
-        routes["SeriesInstanceUID"] = (
+        routes.setdefault("SeriesInstanceUID", []).extend(
             dicom.loc[routed, "SeriesInstanceUID"].astype(str).tolist()
         )
         retain_unrouted(
