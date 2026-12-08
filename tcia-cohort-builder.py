@@ -2302,7 +2302,7 @@ def main() -> None:
                     "subject_id",
                     "resolved_access_level",
                     "dicom_series",
-                    "public_dicom_files_outside_idc",
+                    "other_dicom",
                     "public_non_dicom_files",
                     "controlled_files",
                     "data_categories",
@@ -2313,11 +2313,14 @@ def main() -> None:
                     "sex_at_birth",
                     "vital_status",
                 )
-                if column in working
+                if column in working or column == "other_dicom"
             ]
             page_start = (current_page - 1) * page_size
             page_end = min(page_start + page_size, len(working))
-            page_frame = working.iloc[page_start:page_end]
+            page_frame = working.iloc[page_start:page_end].assign(
+                other_dicom=lambda rows: rows["public_dicom_files_outside_idc"]
+                + rows["nbia_dicom_series"]
+            )
             result = st.dataframe(
                 page_frame[display_columns],
                 hide_index=True,
@@ -2343,9 +2346,9 @@ def main() -> None:
                         "IDC series",
                         help="Participant-linked public DICOM series indexed by IDC.",
                     ),
-                    "public_dicom_files_outside_idc": st.column_config.NumberColumn(
-                        "Other DICOM files",
-                        help="Represented public DICOM files in TCIA packages but absent from IDC.",
+                    "other_dicom": st.column_config.NumberColumn(
+                        "Other DICOM",
+                        help="Public DICOM outside IDC, counted as NBIA series plus individual files in TCIA packages.",
                     ),
                     "public_non_dicom_files": st.column_config.NumberColumn(
                         "Public non-DICOM",

@@ -1851,6 +1851,8 @@ class CohortBuilderDataTests(unittest.TestCase):
             {"dataset_type": "Collection", "short_title": "AHEP0731", "participant_key": "ctdc"},
             {"dataset_type": "Analysis Result", "short_title": title, "participant_key": "annotations"},
         ])
+        members["has_idc_dicom_metadata"] = False
+        members["idc_collection_id"] = ""
         assets = pd.DataFrame([{
             "file_format": "DICOM", "access_level": "open", "modality": "RTSTRUCT",
             "source_version": "1",
@@ -1866,7 +1868,7 @@ class CohortBuilderDataTests(unittest.TestCase):
             mock.patch("cohort_builder_data.load_participant_assets", return_value=assets),
             mock.patch("cohort_builder_data.urlopen", return_value=io.BytesIO(json.dumps(body).encode())),
             mock.patch("cohort_builder_data.public_manifest_scopes", return_value={("Analysis Result", title)}),
-            mock.patch("cohort_builder_data.load_patient_idc", return_value=pd.DataFrame()),
+            mock.patch("cohort_builder_data.load_patient_idc") as load_idc,
         ):
             rows = load_patient_idc_scope(
                 paths, pd.DataFrame(), members, include_all_related=True,
@@ -1874,6 +1876,7 @@ class CohortBuilderDataTests(unittest.TestCase):
                     paths, key, name, "current", kind,
                 ),
             )
+        load_idc.assert_not_called()
         shown = add_idc_viewer_urls(rows, "mixed")
         self.assertEqual(shown["viewer_url"].tolist(), [""])
         self.assertEqual([(i["source"], i["value"]) for i in dicom_cart_items(shown)], [("NBIA", "1.2.3")])

@@ -1614,6 +1614,10 @@ def _load_participant_search_index(path: Path | None) -> pd.DataFrame:
                               AND managed_system = 'crdc_idc'
                               AND instr(upper(COALESCE(file_format, '')), 'DICOM') > 0
                         THEN COALESCE(series_count, 0) ELSE 0 END) AS dicom_series,
+               SUM(CASE WHEN access_level IN ('open', 'public', 'open_noncommercial')
+                              AND managed_system = 'tcia_nbia'
+                              AND upper(COALESCE(file_format, '')) = 'DICOM'
+                        THEN COALESCE(series_count, 0) ELSE 0 END) AS nbia_dicom_series,
                SUM(CASE WHEN access_level IN ('open', 'open_noncommercial')
                               AND source_artifact = 'public_non_dicom_metadata'
                               AND instr(upper(COALESCE(file_format, '')), 'DICOM') > 0
@@ -1679,7 +1683,7 @@ def _load_participant_search_index(path: Path | None) -> pd.DataFrame:
     ):
         result[column] = pd.to_numeric(result.get(column), errors="coerce").fillna(0)
     for column in (
-        "dicom_series", "public_dicom_files_outside_idc", "public_non_dicom_files",
+        "dicom_series", "nbia_dicom_series", "public_dicom_files_outside_idc", "public_non_dicom_files",
         "ct_series", "mha_volumes", "nifti_files", "pathology_images", "controlled_files",
     ):
         result[column] = pd.to_numeric(result.get(column), errors="coerce").fillna(0)
@@ -1928,7 +1932,7 @@ def build_patient_index(paths: DataPaths) -> pd.DataFrame:
         ).drop(columns="_issue_subject_key")
 
     for column in (
-        "dicom_series", "dicom_timepoints", "public_dicom_files_outside_idc", "public_non_dicom_files",
+        "dicom_series", "nbia_dicom_series", "dicom_timepoints", "public_dicom_files_outside_idc", "public_non_dicom_files",
         "ct_series", "mha_volumes", "nifti_files", "pathology_images", "controlled_files",
         "geometry_checked_count", "geometry_not_checked_count",
         "dataset_unlinked_asset_groups", "participant_link_issue_count",
@@ -2237,6 +2241,8 @@ def build_grouped_patient_index(
                 combined[column] = pd.to_numeric(
                     group[column], errors="coerce"
                 ).max(skipna=True)
+        if "nbia_dicom_series" in group:
+            combined["nbia_dicom_series"] = group["nbia_dicom_series"].sum()
         for column in (
             "has_clinical",
             "has_patient_level_clinical_evidence",
@@ -2690,6 +2696,14 @@ def load_patient_idc_scope(
         analysis_result_id = first_present(
             row.get("idc_analysis_result_id")
         ) or None
+        # Keep the fallback when the caller has no IDC search enrichment.
+        has_idc_context = bool(
+            "idc_collection_id" not in row
+            or collection_id
+            or analysis_result_id
+            or first_present(row.get("idc_subject_id"))
+            or row.get("has_idc_dicom_metadata") is not False
+        )
         if (
             current_collection_plan is not None
             and (dataset_type, short_title) in manifest_scopes
@@ -2697,23 +2711,26 @@ def load_patient_idc_scope(
             planned = current_collection_plan(str(row["participant_key"]), short_title, dataset_type)
             if not planned.empty:
                 # Descriptive fields and geometry are transferable only for exact UIDs.
-                detail = load_patient_idc(
-                    paths, catalog, short_title, subject_id,
-                    collection_id=collection_id, analysis_result_id=analysis_result_id,
-                    direct_collection_only=dataset_type == "Collection",
-                )
-                if not detail.empty:
-                    shared = planned.columns.intersection(detail.columns)
-                    planned = planned.merge(
-                        detail.drop(columns=shared.difference(["SeriesInstanceUID"])),
-                        on="SeriesInstanceUID",
-                        how="left",
-                        validate="one_to_one",
+                if has_idc_context and planned["download_provider"].eq("IDC").any():
+                    detail = load_patient_idc(
+                        paths, catalog, short_title, subject_id,
+                        collection_id=collection_id, analysis_result_id=analysis_result_id,
+                        direct_collection_only=dataset_type == "Collection",
                     )
+                    if not detail.empty:
+                        shared = planned.columns.intersection(detail.columns)
+                        planned = planned.merge(
+                            detail.drop(columns=shared.difference(["SeriesInstanceUID"])),
+                            on="SeriesInstanceUID",
+                            how="left",
+                            validate="one_to_one",
+                        )
                 for column in ("StudyDate", "BodyPartExamined"):
                     if column not in planned:
                         planned[column] = None
                 frames.append(planned)
+            continue
+        if not has_idc_context:
             continue
         if combined_idc_scope and dataset_type == "Collection":
             analysis_result_id = None
@@ -2953,7 +2970,10 @@ def load_patient_controlled(
                series_date, study_description, series_description,
                protocol_name, image_count, quality_flag_json
         FROM {source}
-        WHERE lower(short_title) = lower(?)
+        WHERE short_title IN (
+            SELECT short_title FROM (SELECT DISTINCT short_title FROM {source})
+            WHERE lower(short_title) = lower(?)
+        )
           AND lower(COALESCE(NULLIF(TRIM(patient_id), ''),
                             NULLIF(TRIM(participant_id), ''))) = lower(?)
         ORDER BY study_date, study_instance_uid, series_instance_uid, file_name
