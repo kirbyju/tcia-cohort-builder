@@ -1750,6 +1750,42 @@ class CohortBuilderDataTests(unittest.TestCase):
             idc_viewer_url("1.2.3", "1.2.3.4", "CT", "controlled"),
         )
 
+    def test_slicerrad_links_open_only_public_idc_source_images(self):
+        base = {
+            "StudyInstanceUID": "1.2.3",
+            "SeriesInstanceUID": "1.2.3.4",
+            "StudyDate": None,
+            "Modality": "CT",
+            "download_provider": "IDC",
+            "access_level": "open",
+            "crdc_series_uuid": "e3e86cde-da96-44b0-9e3b-b0b7bdd5a675",
+            "aws_bucket": "idc-open-data",
+        }
+        rows = pd.DataFrame([
+            base,
+            {**base, "Modality": "SEG"},
+            {**base, "Modality": "RTSTRUCT"},
+            {**base, "Modality": "SM"},
+            {**base, "access_level": "controlled"},
+            {**base, "download_provider": "NBIA"},
+            {**base, "aws_bucket": "other"},
+            {**base, "crdc_series_uuid": pd.NA},
+        ])
+        shown = add_idc_viewer_urls(rows)
+        self.assertEqual(
+            shown["slicerrad_url"].tolist(),
+            [
+                "https://pieper.github.io/SlicerRAD-IDC/"
+                "?series=e3e86cde-da96-44b0-9e3b-b0b7bdd5a675&bucket=idc-open-data&modality=CT",
+                "", "", "", "", "", "", "",
+            ],
+        )
+        self.assertIn("initialSeriesInstanceUID=1.2.3.4", shown.iloc[0]["viewer_url"])
+        self.assertIn("/slim/studies/", shown.iloc[3]["viewer_url"])
+        legacy = add_idc_viewer_urls(rows.iloc[:1].drop(columns=["crdc_series_uuid", "aws_bucket"]))
+        self.assertEqual(legacy.iloc[0]["slicerrad_url"], "")
+        self.assertEqual(legacy.iloc[0]["viewer_url"], shown.iloc[0]["viewer_url"])
+
     def test_radiology_and_sm_viewers(self):
         radiology_url = idc_viewer_url("1.2.3", "1.2.3.4", "CT", "open")
         self.assertEqual(

@@ -20,7 +20,7 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import pandas as pd
@@ -3256,6 +3256,33 @@ def idc_viewer_url(
     )
 
 
+# The direct S3 launch opens exactly the source image requested. SlicerRAD-IDC's
+# study-based resolver can attach the first SEG without matching its source.
+_SLICERRAD_MODALITIES = {"CT", "MR", "PT", "PET", "NM", "US"}
+_IDC_PUBLIC_AWS_BUCKETS = {"idc-open-data", "idc-open-data-two", "idc-open-data-cr"}
+_IDC_SERIES_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def slicerrad_viewer_url(row: Mapping[str, object]) -> str:
+    if str(row.get("download_provider")) != "IDC" or str(row.get("access_level")) != "open":
+        return ""
+    series = str(row.get("crdc_series_uuid", "")).strip().lower()
+    bucket = str(row.get("aws_bucket", "")).strip()
+    modality = str(row.get("Modality", "")).strip().upper()
+    if (
+        not _IDC_SERIES_UUID.fullmatch(series)
+        or bucket not in _IDC_PUBLIC_AWS_BUCKETS
+        or modality not in _SLICERRAD_MODALITIES
+    ):
+        return ""
+    query = urlencode({
+        "series": series,
+        "bucket": bucket,
+        "modality": "PT" if modality == "PET" else modality,
+    })
+    return f"https://pieper.github.io/SlicerRAD-IDC/?{query}"
+
+
 def add_idc_viewer_urls(
     frame: pd.DataFrame, access_level: str | None = None
 ) -> pd.DataFrame:
@@ -3271,6 +3298,7 @@ def add_idc_viewer_urls(
         ) if row.get("download_provider") == "IDC" or not row.get("download_provider") else "",
         axis=1,
     )
+    result["slicerrad_url"] = result.apply(slicerrad_viewer_url, axis=1)
     result["study_date"] = result["StudyDate"].map(normalize_study_date)
     return result
 

@@ -24,6 +24,8 @@ IDC_COLUMNS = [
     "StudyDescription",
     "BodyPartExamined",
     "SeriesInstanceUID",
+    "crdc_series_uuid",
+    "aws_bucket",
     "SeriesDate",
     "Modality",
     "SeriesDescription",
