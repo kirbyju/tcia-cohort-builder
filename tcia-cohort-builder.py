@@ -1019,6 +1019,10 @@ def render_imaging(
                 st.info("No public DICOM series are available in this selection.")
         else:
             shown = add_idc_viewer_urls(dicom, access)
+            microscopy = shown["Modality"].fillna("").str.upper().eq("SM")
+            shown["ohif_url"] = shown["viewer_url"].where(~microscopy, "")
+            if microscopy.any():
+                shown["slim_url"] = shown["viewer_url"].where(microscopy, "")
             columns = [
                 column
                 for column in (
@@ -1030,7 +1034,9 @@ def render_imaging(
                     "instanceCount",
                     "SeriesInstanceUID",
                     "download_provider",
-                    "viewer_url",
+                    "ohif_url",
+                    "slicerrad_url",
+                    "slim_url",
                 )
                 if column in shown
             ]
@@ -1039,7 +1045,13 @@ def render_imaging(
                 hide_index=True,
                 width="stretch",
                 column_config={
-                    "viewer_url": st.column_config.LinkColumn("Viewer", display_text="Open viewer"),
+                    "ohif_url": st.column_config.LinkColumn("OHIF", display_text="Open OHIF"),
+                    "slicerrad_url": st.column_config.LinkColumn(
+                        "SlicerRAD",
+                        display_text="Open SlicerRAD",
+                        help="Open the selected public IDC image series in 3D. Requires WebGPU.",
+                    ),
+                    "slim_url": st.column_config.LinkColumn("SliM", display_text="Open SliM"),
                     "geometry_status": st.column_config.TextColumn("Image geometry"),
                     "download_provider": st.column_config.TextColumn("Download source"),
                 },
